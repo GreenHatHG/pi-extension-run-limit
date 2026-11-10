@@ -99,6 +99,30 @@ describe("run-limit extension", () => {
 		}
 	});
 
+	it("REGRESSION (2026-11-10 fund-trading-demo session): a bash tmux wait-for on a sub-agent does not count", async () => {
+		// web_research returns instantly, but the model then blocks in bash:
+		//   tmux -L pi-sub wait-for research-...-done  (timeout 1800)
+		// That wait lasted 24m29s and fired a false 25min overrun.
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		vi.useFakeTimers();
+		try {
+			await rt.emit("tool_execution_start", {
+				toolCallId: "w",
+				toolName: "bash",
+				args: { command: 'tmux -L pi-sub wait-for research-abc-done 2>&1; echo "exit=$?"', timeout: 1800 },
+			});
+			vi.advanceTimersByTime(30 * 60_000); // 30min of sub-agent wait
+			await rt.emit("tool_execution_end", { toolCallId: "w", result: {}, isError: false });
+			expect(rt.sentMessages).toHaveLength(0);
+
+			// a regular bash call afterwards still counts
+			await toolFor(61 * 60_000);
+			expect(rt.sentMessages).toHaveLength(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("network stalls do not count: gaps over 10s between deltas are dropped", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
 		vi.useFakeTimers();

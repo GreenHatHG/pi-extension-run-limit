@@ -31,6 +31,25 @@ const STATUS_KEY = "run-limit";
  */
 const DELEGATION_TOOLS = new Set(["spawn_sub", "web_research", "verification", "advisor"]);
 
+/**
+ * Sub-agent results tell the model to wait via a bash call like
+ * `tmux -L pi-sub wait-for <name>-done` — that bash wall time is delegation wait too
+ * (real case: a 24m29s wait fired a false overrun at 25min).
+ */
+const SUBAGENT_WAIT_RE = /\btmux\s+-L\s+\S*sub\S*\s+wait-for\b/;
+
+function isDelegationWait(toolName: string, args: unknown): boolean {
+	if (DELEGATION_TOOLS.has(toolName)) return true;
+	if (toolName === "bash") {
+		const command = (args as { command?: unknown } | undefined)?.command;
+		if (typeof command === "string" && SUBAGENT_WAIT_RE.test(command)) return true;
+	}
+	return false;
+}
+
+/** tool_execution_end carries no args, so delegation-wait call ids are remembered at start. */
+const skippedToolCalls = new Set<string>();
+
 /** Messages the run-limit itself sent; they must not reset the exchange clock. */
 const OVERRUN_CUSTOM_TYPE = "run-limit-overrun";
 
@@ -59,6 +78,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		lastStreamTick = null;
 		toolStartedAt = null;
 		watchdogFrozen = false;
+		skippedToolCalls.clear();
 	}
 
 	function fmt(min: number): string {
@@ -148,8 +168,11 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 
 	// Tool execution IS work (including shell command waits): count wall time start→end.
 	pi.on("tool_execution_start", (event) => {
+		if (isDelegationWait(event.toolName, event.args)) {
+			skippedToolCalls.add(event.toolCallId);
+			return;
+		}
 		if (!cfg || cfg.maxrunMinutes === 0 || firedThisExchange || watchdogFrozen) return;
-		if (DELEGATION_TOOLS.has(event.toolName)) return;
 		if (workMs === null) workMs = 0;
 		toolStartedAt = Date.now();
 		// A tool call starting also closes any open stream tick.
@@ -160,7 +183,8 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
-		if (DELEGATION_TOOLS.has(event.toolName)) return;
+		const skipped = skippedToolCalls.delete(event.toolCallId);
+		if (skipped) return;
 		if (watchdogFrozen) {
 			toolStartedAt = null;
 			return;

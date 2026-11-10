@@ -1,6 +1,6 @@
 ---
 created_at: 2026-11-02
-updated_at: 2026-11-03
+updated_at: 2026-11-10
 topic: pi-extension-run-limit-overrun-steer
 status: resolved
 affected_modules: [pi-extension-run-limit, pi-watchdog]
@@ -26,9 +26,11 @@ A pi coding-agent session burned 70 minutes on a bug whose root cause was visibl
   - **Failure Reason**: pi emits `agent_start` BEFORE the user `message_start` that caused it (agent loop: `emit(agent_start)` → `for initialMessages: emit(message_start)`). The user-message reset ran right after the clock was set and wiped it to `null`. Every later `tool_execution_start` hit the `exchangeStartedAt === null` guard and returned early — the fuse never armed. A real 24-min session (kitmux, ~90 tool calls) got zero warnings. Unit tests missed it because they hand-ordered `agent_start` → `tool_execution_start` without the interleaved `message_start`.
 - **Attempt (v2b, REJECTED)**: a 30s `setInterval` timer to catch no-tool stretches.
   - **Failure Reason**: counts idle and network wait as work. User's actual spec: only LLM work counts — thinking, tool calls, shell waits; NOT network request waits. Timer contradicts the semantics.
+- **Attempt (v3, FAILED in production — root cause of the 2026-11-10 fund-trading-demo false overrun)**: exclude delegation via tool NAME only (`DELEGATION_TOOLS = {spawn_sub, web_research, verification, advisor}`).
+  - **Failure Reason**: `spawn_sub`/`web_research` return instantly; the REAL waiting happens later in a plain `bash` call: `tmux -L pi-sub wait-for <name>-done` (the sub-agent result text instructs the model to run exactly this). One such bash wait lasted 24m29s and fired a false overrun at 25min (limit 20). Tool-name exclusion only skips the start call, never the blocking wait.
 - **Research facts (verified via web, 2024–2026)**: SWE-agent "agents succeed quickly, fail slowly" (arXiv 2405.15793); overthinking score inversely correlates with performance, selecting low-overthinking trajectories wins ~30% at 43% less compute (arXiv 2502.08235); dynamic turn budgets beat fixed by 12–24% (arXiv 2510.16786). All effective mitigations are harness-enforced (gates, blocks, injected budget warnings), never prompt-advisory.
 
-## 3. Decision & Verified Solution (v3 — work-time fuse, 2026-11-03)
+## 3. Decision & Verified Solution (v3 — work-time fuse, 2026-11-03; v3.1 subagent-wait exclusion, 2026-11-10)
 - **Chosen Approach**: separate atomic plugin `~/projects/pi-extension-run-limit` (user prefers one-repo-per-extension). One job: accumulate **LLM WORK TIME** per exchange; past `maxrun` minutes, send ONE steer: `pi.sendMessage({customType:"run-limit-overrun", ...}, {triggerTurn:true, deliverAs:"steer"})`. Work time = (a) model streaming: span between consecutive `message_update` deltas, gaps > 10s (`STALL_GAP_MS`) treated as network stall and dropped, TTFT never counted (first delta starts the tick); (b) tool execution wall time `tool_execution_start`→`tool_execution_end` (includes shell waits); (c) watchdog decision windows (`pi-watchdog:nudge` → `continuation`/`stopped`/`fold`) are FROZEN — time inside neither counts nor resets prior accumulation. No timer. `message_end` (assistant) is an extra fuse checkpoint covering thinking-only stretches with no tools. Verified: 27/27 unit tests, 21 adversarial probes, E2E in real pi (maxrun=1 + two 35s sleeps → exactly one overrun steer in session JSONL).
 - **Why accumulation beats wall-clock**: a fuse should measure what the user pays for (model+tool work), and it is immune to the `agent_start`/`message_start` event-order race — neither event touches the accumulator; only a real user `message_start` resets it.
 - **Key Changes**:
@@ -62,6 +64,7 @@ A pi coding-agent session burned 70 minutes on a bug whose root cause was visibl
   ```
   Install: `pi install ~/projects/pi-extension-run-limit`. Daily driver: `PI_WATCHDOG="timeout=5 mode=keep" PI_RUN_LIMIT="maxrun=20"`.
 - **Default rationale**: `maxrun=20` sits just above p90 of measured real exchanges (40 sessions, ~90 exchanges) — never interrupts healthy work, catches the 30–80 min runaways. No percentile auto-adaptation: small sample + idle outliers (24h user-away) break it; matches watchdog's "strict, no guessing" philosophy.
+- **v3.1 (2026-11-10) — bash subagent-wait exclusion**: a bash command matching `\btmux\s+-L\s+\S*sub\S*\s+wait-for\b` is a delegation wait; skip it like `spawn_sub`. Since `tool_execution_end` events carry NO `args`, `tool_execution_start` records skipped `toolCallId`s in a set and `tool_execution_end` checks/deletes from it. Set is cleared in `resetExchange()`. Narrow regex on purpose: other tmux usage (`new-session`, `kill-session`, quoted socket `'pi-sub'`) still counts — over-counting is the safe direction. Verified: 28/28 tests, tsc + biome clean, 8 independent adversarial probes (id reuse after reset, duplicate end, orphan end, undefined args).
 
 ## 4. Hard Constraints for Future AI
 - NEVER reset the fire latch or accumulator in `agent_start` — only a real (non-`[Automated`) user `message_start` resets, and pi emits `agent_start` BEFORE that `message_start`, so any clock set in `agent_start` will be wiped by design.
@@ -71,6 +74,8 @@ A pi coding-agent session burned 70 minutes on a bug whose root cause was visibl
 - NEVER send the overrun as a `watchdog_decide` check or own the persistent status bar — plain steer + transient status only, or it conflicts with pi-watchdog.
 - ALWAYS send the steer via `deliverAs: "steer"` + `triggerTurn: true` (interrupt mid-run); `followUp` waits for agent settle, `nextTurn` never interrupts.
 - NEVER make the plugin's own injected message reset the exchange (prefix all injections with `[Automated`).
+- NEVER delegate-exclude by tool NAME alone — subagent waiting happens in later `bash` `tmux -L pi-sub wait-for` calls; match the command shape too.
+- ALWAYS track skipped delegation tool calls by `toolCallId` in a set — `tool_execution_end` has no `args`, so end-time name/command matching is impossible.
 - ALWAYS regression-test the REAL pi event order (`agent_start` → user `message_start` → tools) — hand-ordered events hid the v2 bug.
 - NEVER build prompt-only "don't overthink" mitigations — harness-enforced gates only.
 - Prefer `context`-event injection ONLY for soft per-call reminders; for forced checkpoints, interrupt via steer.
