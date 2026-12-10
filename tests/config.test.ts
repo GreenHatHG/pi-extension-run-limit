@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_MAXRUN_MINUTES, loadEnvConfig, overrunText, parseRunLimitConfig } from "../src/config";
+import {
+	DEFAULT_MAXREP,
+	DEFAULT_MAXRUN_MINUTES,
+	loadEnvConfig,
+	loopText,
+	overrunText,
+	parseRunLimitConfig,
+} from "../src/config";
 
 describe("parseRunLimitConfig", () => {
 	it("empty input gives defaults", () => {
 		const r = parseRunLimitConfig("");
-		expect(r.ok && r.config).toEqual({ maxrunMinutes: DEFAULT_MAXRUN_MINUTES });
+		expect(r.ok && r.config).toEqual({ maxrunMinutes: DEFAULT_MAXRUN_MINUTES, maxrep: DEFAULT_MAXREP });
 	});
 
 	it("maxrun=30 sets minutes", () => {
@@ -31,11 +38,19 @@ describe("parseRunLimitConfig", () => {
 	it("unknown keys are rejected", () => {
 		expect(parseRunLimitConfig("timeout=5").ok).toBe(false);
 	});
+
+	it("maxrep parses; 0 is kept as the disable value", () => {
+		const r8 = parseRunLimitConfig("maxrep=8");
+		const r0 = parseRunLimitConfig("maxrep=0");
+		expect(r8.ok && r8.config.maxrep).toBe(8);
+		expect(r0.ok && r0.config.maxrep).toBe(0);
+		expect(parseRunLimitConfig("maxrep=abc").ok).toBe(false);
+	});
 });
 
 describe("loadEnvConfig", () => {
 	it("unset env gives defaults", () => {
-		expect(loadEnvConfig({}).config).toEqual({ maxrunMinutes: DEFAULT_MAXRUN_MINUTES });
+		expect(loadEnvConfig({}).config).toEqual({ maxrunMinutes: DEFAULT_MAXRUN_MINUTES, maxrep: DEFAULT_MAXREP });
 	});
 
 	it("0/false disables", () => {
@@ -53,6 +68,19 @@ describe("loadEnvConfig", () => {
 
 	it("malformed values return an error", () => {
 		expect(loadEnvConfig({ PI_RUN_LIMIT: "bogus" }).error).toBeDefined();
+	});
+});
+
+describe("loopText", () => {
+	it("names the repeat count and demands a hypothesis checkpoint", () => {
+		const t = loopText(6);
+		expect(t).toContain("6 times");
+		expect(t).toContain("hypothesis");
+		expect(t).toContain("[Automated thinking-loop breaker");
+	});
+
+	it("appends the extra order when given", () => {
+		expect(loopText(6, "focus")).toContain("Task instruction: focus");
 	});
 });
 

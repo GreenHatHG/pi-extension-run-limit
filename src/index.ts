@@ -23,7 +23,8 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadEnvConfig, overrunText, type RunLimitConfig } from "./config";
+import { loadEnvConfig, loopText, overrunText, type RunLimitConfig } from "./config";
+import { ThinkingLoopDetector } from "./loopdetect";
 
 /** Status-bar key (only shown while a run is live and armed; never fights another extension's line). */
 const STATUS_KEY = "run-limit";
@@ -70,6 +71,9 @@ const TICK_MS = 1_000;
 /** Max fuse fires per exchange (each after maxrun of net work since the previous fire). */
 const MAX_FIRES = 2;
 
+/** Custom message type for the loop breaker's steer (loop breaker has its own latch). */
+const LOOP_CUSTOM_TYPE = "run-limit-loop";
+
 export default function runLimitExtension(pi: ExtensionAPI): void {
 	let cfg: RunLimitConfig | undefined;
 	/** Confirmed work ms of the current exchange; null while idle (no work seen yet). */
@@ -86,6 +90,10 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 	let lastFireMark = 0;
 	/** Watchdog decision window (nudge → continuation/stopped): counting is frozen, not reset. */
 	let watchdogFrozen = false;
+	/** Stuck-thinking-loop detector for the current assistant message; null while idle. */
+	let loopDetector: ThinkingLoopDetector | null = null;
+	/** Fires used by the loop breaker this exchange (its own latch, independent of the fuse). */
+	let loopFires = 0;
 	/** The 1s tick; started at session_start, runs for the whole session. */
 	let tick: ReturnType<typeof setInterval> | undefined;
 	/** Last tick timestamp, for dt. */
@@ -99,6 +107,8 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		fires = 0;
 		lastFireMark = 0;
 		watchdogFrozen = false;
+		loopDetector = null;
+		loopFires = 0;
 		skippedToolCalls.clear();
 	}
 
@@ -190,7 +200,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		const loaded = loadEnvConfig();
 		if (loaded.error) {
 			ctx.ui.notify(`run-limit: ${loaded.error}`, "error");
-			cfg = { maxrunMinutes: 0 };
+			cfg = { maxrunMinutes: 0, maxrep: 0 };
 		} else {
 			cfg = loaded.config;
 		}
@@ -212,11 +222,13 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		if (ev.type === "start") {
 			lastStreamTick = null; // TTFT: nothing counts until the first content delta
 			pendingMs = 0;
+			loopDetector = cfg.maxrep > 0 && loopFires < 1 ? new ThinkingLoopDetector(cfg.maxrep) : null;
 			return;
 		}
 		if (ev.type === "done" || ev.type === "error") {
 			commitPending();
 			lastStreamTick = null;
+			loopDetector = null;
 			return;
 		}
 		// Content delta: if this is the first, arm; otherwise confirm the gap that just ended.
@@ -226,7 +238,31 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 			commitPending();
 		}
 		lastStreamTick = Date.now();
+		checkThinkingLoop(ev, currentCtx);
 	});
+
+	/** Abort + steer once the current stream's thinking repeats one sentence too often. */
+	function checkThinkingLoop(ev: { type: string; delta?: string }, ctx: ExtensionContext | undefined): void {
+		if (!loopDetector || ev.type !== "thinking_delta" || typeof ev.delta !== "string") return;
+		const repeats = loopDetector.observe(ev.delta);
+		if (repeats < (cfg?.maxrep ?? Infinity)) return;
+		loopFires++;
+		loopDetector = null; // one break per message; exchange latch keeps the total at 1
+		try {
+			ctx?.abort();
+			pi.sendMessage(
+				{
+					customType: LOOP_CUSTOM_TYPE,
+					content: loopText(repeats, cfg?.message),
+					display: true,
+				},
+				{ triggerTurn: true, deliverAs: "steer" },
+			);
+			ctx?.ui.notify(`run-limit: stuck thinking loop detected (${repeats} repeats), aborted`, "warning");
+		} catch {
+			// Stale session: the abort already happened or nothing was running.
+		}
+	}
 
 	// Tool execution is work with exact event boundaries: start→end span is added once, on end.
 	pi.on("tool_execution_start", (event) => {

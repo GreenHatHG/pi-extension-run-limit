@@ -10,20 +10,27 @@
  * network waits/idle, but relaxed stall rules + slow public-site models justify the headroom. */
 export const DEFAULT_MAXRUN_MINUTES = 30;
 
+/** Repeats of one thinking sentence that count as a stuck loop (0 disables the loop breaker).
+ * Calibrated on ~11.5k real thinking blocks: healthy p99 = 3 repeats, stuck floor = 6. */
+export const DEFAULT_MAXREP = 6;
+
 export interface RunLimitConfig {
 	/** Master switch: 0 minutes disables everything. */
 	maxrunMinutes: number;
+	/** Stuck-thinking-loop threshold: repeats of one sentence that abort the stream (0 = off). */
+	maxrep: number;
 	/** Optional extra order glued after the fixed overrun line (same idea as watchdog's message=). */
 	message?: string;
 }
 
 export const DEFAULT_CONFIG: RunLimitConfig = {
 	maxrunMinutes: DEFAULT_MAXRUN_MINUTES,
+	maxrep: DEFAULT_MAXREP,
 };
 
 export type ParsedConfig = { ok: true; config: RunLimitConfig } | { ok: false; error: string };
 
-const KNOWN_KEYS = "maxrun/message";
+const KNOWN_KEYS = "maxrun/maxrep/message";
 
 /** Strict parser shared by the env var and any future command args. */
 export function parseRunLimitConfig(raw: string): ParsedConfig {
@@ -43,6 +50,13 @@ export function parseRunLimitConfig(raw: string): ParsedConfig {
 					error: `maxrun value "${value}" is not a whole number of minutes, e.g. maxrun=30 (0 disables)`,
 				};
 			config.maxrunMinutes = parseInt(value, 10);
+		} else if (key === "maxrep") {
+			if (!/^\d+$/.test(value))
+				return {
+					ok: false,
+					error: `maxrep value "${value}" is not a whole number, e.g. maxrep=6 (0 disables)`,
+				};
+			config.maxrep = parseInt(value, 10);
 		} else if (key === "message") {
 			const joined = [value, ...tokens.slice(i + 1)].filter(Boolean).join(" ").trim();
 			config.message = joined || undefined;
@@ -66,11 +80,20 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): { config?: 
 	const raw = env.PI_RUN_LIMIT;
 	if (raw === undefined || raw.trim() === "") return { config: { ...DEFAULT_CONFIG } };
 	const lowered = raw.trim().toLowerCase();
-	if (lowered === "0" || lowered === "false") return { config: { maxrunMinutes: 0 } };
+	if (lowered === "0" || lowered === "false") return { config: { maxrunMinutes: 0, maxrep: 0 } };
 	if (lowered === "1" || lowered === "true") return { config: { ...DEFAULT_CONFIG } };
 	const parsed = parseRunLimitConfig(raw);
 	if (!parsed.ok) return { error: parsed.error };
 	return { config: parsed.config };
+}
+
+/** The fixed loop-break line; message= only adds to it, never replaces it. */
+export function loopText(repeats: number, extra?: string): string {
+	const line =
+		`[Automated thinking-loop breaker — not user input] Your response repeated the same sentences ${repeats} times (stuck thinking loop) and was aborted. ` +
+		"Re-examine before continuing: state your current root-cause hypothesis (file:line) and the single cheapest test that would confirm or refute it. " +
+		"If the task is essentially done, wrap up and deliver now. Do not restate reasoning you have already written — every sentence must add something new.";
+	return extra ? `${line}\n\nTask instruction: ${extra}` : line;
 }
 
 /** The fixed overrun trigger line; message= only adds to it, never replaces it. */
