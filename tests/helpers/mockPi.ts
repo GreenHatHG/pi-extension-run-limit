@@ -22,11 +22,13 @@ export function createMockRuntime() {
 	const statusBars = new Map<string, string | undefined>();
 	const sentUserMessages: Array<{ content: string; options?: unknown }> = [];
 	const sentMessages: Array<{ message: any; options?: unknown }> = [];
+	const aborts: number[] = [];
 
 	const ctx: any = {
 		hasUI: true,
 		cwd: "/project",
 		isIdle: () => true,
+		abort: () => aborts.push(Date.now()),
 		sessionManager: {
 			getBranch: () => sessionEntries,
 		},
@@ -118,6 +120,7 @@ export function createMockRuntime() {
 		commands,
 		sentUserMessages,
 		sentMessages,
+		aborts,
 	};
 }
 

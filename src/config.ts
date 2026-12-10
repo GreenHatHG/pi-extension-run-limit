@@ -6,8 +6,9 @@
  * process-level fuse, and the env var (or PI_RUN_LIMIT=0 to disable) is the one place to set it.
  */
 
-/** Minutes an exchange may run before the overrun steer fires. */
-export const DEFAULT_MAXRUN_MINUTES = 20;
+/** Minutes an exchange may run before the overrun steer fires. 30: work-time counting is net of
+ * network waits/idle, but relaxed stall rules + slow public-site models justify the headroom. */
+export const DEFAULT_MAXRUN_MINUTES = 30;
 
 export interface RunLimitConfig {
 	/** Master switch: 0 minutes disables everything. */
@@ -39,7 +40,7 @@ export function parseRunLimitConfig(raw: string): ParsedConfig {
 			if (!/^\d+$/.test(value))
 				return {
 					ok: false,
-					error: `maxrun value "${value}" is not a whole number of minutes, e.g. maxrun=20 (0 disables)`,
+					error: `maxrun value "${value}" is not a whole number of minutes, e.g. maxrun=30 (0 disables)`,
 				};
 			config.maxrunMinutes = parseInt(value, 10);
 		} else if (key === "message") {
@@ -56,7 +57,7 @@ export function parseRunLimitConfig(raw: string): ParsedConfig {
 /**
  * PI_RUN_LIMIT env var, same conventions as PI_WATCHDOG:
  *   PI_RUN_LIMIT=0 / false        off
- *   PI_RUN_LIMIT=1 / true         defaults (maxrun=20)
+ *   PI_RUN_LIMIT=1 / true         defaults (maxrun=30)
  *   PI_RUN_LIMIT="maxrun=30"      30 minutes
  *   PI_RUN_LIMIT="maxrun=15 message=focus"  15 minutes plus an extra order
  * Unset = defaults. A malformed value errors to the session instead of guessing.

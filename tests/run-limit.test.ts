@@ -5,7 +5,9 @@ let rt: MockRuntime;
 
 const mod = () => import("../src/index.ts");
 
+/** Fake timers MUST be active before setup(): session_start arms the 1s tick interval. */
 async function setup(env: Record<string, string> = {}) {
+	vi.useFakeTimers();
 	rt = createMockRuntime();
 	process.env.PI_RUN_LIMIT = env.PI_RUN_LIMIT ?? "";
 	if (env.PI_RUN_LIMIT === "") delete process.env.PI_RUN_LIMIT;
@@ -15,13 +17,17 @@ async function setup(env: Record<string, string> = {}) {
 	return m;
 }
 
+function teardown() {
+	vi.useRealTimers();
+}
+
 /** A stream delta event at the current (fake) clock. */
 const delta = (type = "thinking_delta") => ({
 	type,
 	assistantMessageEvent: { type, delta: "x" },
 });
 
-/** Simulate a stream that starts now, emits a delta every 500ms, and finishes `spanMs` later. */
+/** Simulate a stream that emits a delta every 500ms and finishes `spanMs` later. */
 async function streamFor(spanMs: number) {
 	vi.advanceTimersByTime(1);
 	await rt.emit("message_update", delta());
@@ -34,8 +40,8 @@ async function streamFor(spanMs: number) {
 	await rt.emit("message_end", { message: { role: "assistant", content: [] } });
 }
 
-async function toolFor(spanMs: number) {
-	await rt.emit("tool_execution_start", { toolCallId: "t", toolName: "bash", args: {} });
+async function toolFor(spanMs: number, name = "bash", args: unknown = {}) {
+	await rt.emit("tool_execution_start", { toolCallId: "t", toolName: name, args });
 	vi.advanceTimersByTime(spanMs);
 	await rt.emit("tool_execution_end", { toolCallId: "t", result: {}, isError: false });
 }
@@ -48,55 +54,45 @@ describe("run-limit extension", () => {
 
 	it("PI_RUN_LIMIT=0 disables everything", async () => {
 		await setup({ PI_RUN_LIMIT: "0" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(60 * 60_000);
-			expect(rt.sentMessages).toHaveLength(0);
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(60 * 60_000);
+		expect(rt.sentMessages).toHaveLength(0);
+		teardown();
 	});
 
 	it("a malformed PI_RUN_LIMIT errors and disables the fuse", async () => {
 		await setup({ PI_RUN_LIMIT: "bogus" });
 		expect(rt.notifications.some((n) => n.kind === "error" && n.msg.includes("run-limit"))).toBe(true);
-		vi.useFakeTimers();
-		try {
-			await streamFor(60 * 60_000);
-			expect(rt.sentMessages).toHaveLength(0);
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(60 * 60_000);
+		expect(rt.sentMessages).toHaveLength(0);
+		teardown();
 	});
 
-	it("thinking-only stream past the limit fires exactly one steer (no tools involved)", async () => {
+	it("thinking-only stream past the limit aborts and fires; re-arms once after another maxrun of work", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(61 * 60_000);
-			expect(rt.sentMessages).toHaveLength(1);
-			const { message, options } = rt.sentMessages[0]!;
-			expect(message.customType).toBe("run-limit-overrun");
-			expect(message.content).toContain("[Automated run-overrun");
-			expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
-			// more work in the same exchange does not re-fire
-			await streamFor(60 * 60_000);
-			expect(rt.sentMessages).toHaveLength(1);
-			expect(rt.statusBars.get("run-limit")).toContain("fired");
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(61 * 60_000);
+		// two fires inside one 61min stream: at 1min and 2min of net work (max 2 per exchange)
+		expect(rt.sentMessages).toHaveLength(2);
+		const { message, options } = rt.sentMessages[0]!;
+		expect(message.customType).toBe("run-limit-overrun");
+		expect(message.content).toContain("[Automated run-overrun");
+		expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
+		expect(rt.aborts).toHaveLength(2); // the stuck streams were aborted
+
+		// spent: a third maxrun of work does not fire again
+		await streamFor(61 * 60_000);
+		expect(rt.sentMessages).toHaveLength(2);
+		expect(rt.statusBars.get("run-limit")).toContain("fired");
+		teardown();
 	});
 
 	it("tool execution time counts toward the limit, including shell waits", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			await toolFor(61 * 60_000);
-			expect(rt.sentMessages).toHaveLength(1);
-		} finally {
-			vi.useRealTimers();
-		}
+		await toolFor(61 * 60_000);
+		// a hung tool is caught by the tick's open-span check; the second fire at +1min net
+		// work also lands while the tool is still open
+		expect(rt.sentMessages).toHaveLength(2);
+		expect(rt.aborts).toHaveLength(2);
+		teardown();
 	});
 
 	it("REGRESSION (2026-11-10 fund-trading-demo session): a bash tmux wait-for on a sub-agent does not count", async () => {
@@ -104,198 +100,207 @@ describe("run-limit extension", () => {
 		//   tmux -L pi-sub wait-for research-...-done  (timeout 1800)
 		// That wait lasted 24m29s and fired a false 25min overrun.
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			await rt.emit("tool_execution_start", {
-				toolCallId: "w",
-				toolName: "bash",
-				args: { command: 'tmux -L pi-sub wait-for research-abc-done 2>&1; echo "exit=$?"', timeout: 1800 },
-			});
-			vi.advanceTimersByTime(30 * 60_000); // 30min of sub-agent wait
-			await rt.emit("tool_execution_end", { toolCallId: "w", result: {}, isError: false });
-			expect(rt.sentMessages).toHaveLength(0);
+		await rt.emit("tool_execution_start", {
+			toolCallId: "w",
+			toolName: "bash",
+			args: { command: 'tmux -L pi-sub wait-for research-abc-done 2>&1; echo "exit=$?"', timeout: 1800 },
+		});
+		vi.advanceTimersByTime(30 * 60_000); // 30min of sub-agent wait
+		await rt.emit("tool_execution_end", { toolCallId: "w", result: {}, isError: false });
+		expect(rt.sentMessages).toHaveLength(0);
 
-			// a regular bash call afterwards still counts
-			await toolFor(61 * 60_000);
-			expect(rt.sentMessages).toHaveLength(1);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("network stalls do not count: gaps over 10s between deltas are dropped", async () => {
-		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			// 5 minutes of 20s-gapped deltas = 0 counted work (every gap > 10s stall threshold)
-			vi.advanceTimersByTime(1);
-			await rt.emit("message_update", delta());
-			for (let i = 0; i < 15; i++) {
-				vi.advanceTimersByTime(20_000);
-				await rt.emit("message_update", delta());
-			}
-			await rt.emit("message_end", { message: { role: "assistant", content: [] } });
-			expect(rt.sentMessages).toHaveLength(0);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("TTFT (wait before the first delta) does not count", async () => {
-		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			// 10 minutes of stall before the first delta, then a short burst
-			vi.advanceTimersByTime(10 * 60_000);
-			await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
-			await streamFor(30_000);
-			expect(rt.sentMessages).toHaveLength(0);
-			// only the 30s of real generation counted, not the 10min TTFT
-			expect(rt.statusBars.get("run-limit")).toContain("30s/1m");
-		} finally {
-			vi.useRealTimers();
-		}
+		// a regular bash call afterwards still counts
+		await toolFor(61 * 60_000);
+		// hung-tool open span + event span both land: fires at 1min and 2min net work
+		expect(rt.sentMessages).toHaveLength(2);
+		teardown();
 	});
 
 	it("REGRESSION (real pi event order): agent_start -> message_start(user) -> tool_execution_start still fires", async () => {
 		// pi emits agent_start BEFORE the user message_start that triggered it. The old code set
 		// exchangeStartedAt on agent_start and immediately wiped it on message_start -> fuse never armed.
-		// New model accumulates work, so this order must still fire.
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			// real order: agent_start fires first (pi bundle: emit agent_start, then message_start)
-			await rt.emit("agent_start", {});
-			await rt.emit("message_start", {
-				message: { role: "user", content: [{ type: "text", text: "please debug this" }] },
-			});
-			await toolFor(61 * 60_000);
-			expect(rt.sentMessages).toHaveLength(1);
-		} finally {
-			vi.useRealTimers();
-		}
+		await rt.emit("agent_start", {});
+		await rt.emit("message_start", {
+			message: { role: "user", content: [{ type: "text", text: "please debug this" }] },
+		});
+		await toolFor(61 * 60_000);
+		// fires at 1min and 2min net work (both during the still-open tool)
+		expect(rt.sentMessages).toHaveLength(2);
+		teardown();
 	});
 
-	it("a real user message resets accumulated work; watchdog-steered runs keep accumulating", async () => {
+	it("a real user message resets the exchange; watchdog-steered runs keep accumulating", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(50 * 60_000);
-			expect(rt.sentMessages).toHaveLength(1); // fired at 50min
-			// watchdog nudge: new agent run, but the "user" message is an automated injection
-			await rt.emit("message_start", {
-				message: { role: "user", content: [{ type: "text", text: "[Automated watchdog check] keep going" }] },
-			});
-			await streamFor(50 * 60_000);
-			// fuse already spent this exchange -> still exactly one
-			expect(rt.sentMessages).toHaveLength(1);
+		await streamFor(61 * 60_000);
+		expect(rt.sentMessages).toHaveLength(2); // fired twice (1min and 2min net work)
 
-			// a real user message resets everything
-			await rt.emit("message_start", {
-				message: { role: "user", content: [{ type: "text", text: "new question from me" }] },
-			});
-			await streamFor(30_000);
-			expect(rt.sentMessages).toHaveLength(1); // still one; new exchange only 30s of work
-		} finally {
-			vi.useRealTimers();
-		}
+		// watchdog nudge: new agent run, but the "user" message is an automated injection
+		await rt.emit("message_start", {
+			message: { role: "user", content: [{ type: "text", text: "[Automated watchdog check] keep going" }] },
+		});
+		// fires spent this exchange
+		await streamFor(61 * 60_000);
+		expect(rt.sentMessages).toHaveLength(2);
+
+		// a real user message resets everything
+		await rt.emit("message_start", {
+			message: { role: "user", content: [{ type: "text", text: "new question from me" }] },
+		});
+		await streamFor(30_000);
+		expect(rt.sentMessages).toHaveLength(2); // still two; new exchange only 30s of work
+		teardown();
 	});
 
 	it("stream time and tool time accumulate across the same exchange", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(40 * 60_000);
-			await toolFor(40 * 60_000);
-			// 80min combined > 1min limit, fired at tool end (crossing happened mid-tool)
-			expect(rt.sentMessages).toHaveLength(1);
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(40 * 60_000);
+		await toolFor(40 * 60_000);
+		// 80min combined > 1min limit; fires at 1min and 2min net work
+		expect(rt.sentMessages).toHaveLength(2);
+		teardown();
 	});
 
 	it("short healthy work never fires and status shows live progress", async () => {
-		await setup({ PI_RUN_LIMIT: "maxrun=20" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(30_000);
-			await toolFor(10_000);
-			expect(rt.sentMessages).toHaveLength(0);
-			expect(rt.statusBars.get("run-limit")).toContain("0s/20m");
-		} finally {
-			vi.useRealTimers();
-		}
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		await streamFor(30_000);
+		await toolFor(10_000);
+		expect(rt.sentMessages).toHaveLength(0);
+		expect(rt.statusBars.get("run-limit")).toContain("39s/30m");
+		teardown();
+	});
+});
+
+describe("run-limit stream counting semantics", () => {
+	it("TTFT (wait before the first delta) does not count", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		// 10 minutes of stall before the first delta, then a short burst
+		vi.advanceTimersByTime(10 * 60_000);
+		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
+		await streamFor(30_000);
+		expect(rt.sentMessages).toHaveLength(0);
+		// only the 30s of real generation counted, not the 10min TTFT
+		expect(rt.statusBars.get("run-limit")).toContain("29s/1m");
+		teardown();
+	});
+
+	it("a stream that goes silent (dead network) voids its pending time: no burn, no fire", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		vi.advanceTimersByTime(1);
+		await rt.emit("message_update", delta());
+		// 20s of real generation, then silence. The fuse only counts confirmed work, and pending
+		// (the silent gap) never fires it — so the effective total can reach the limit but the
+		// abort must not fire while the gap is unknowable; past 60s the gap voids entirely.
+		vi.advanceTimersByTime(20_000);
+		await rt.emit("message_update", delta());
+		vi.advanceTimersByTime(10 * 60_000); // gap way past the 60s stall threshold
+		expect(rt.sentMessages).toHaveLength(0);
+		expect(rt.aborts).toHaveLength(0);
+		// the gap is still past the void threshold, so the fresh 20s contribute nothing either:
+		// display shows only the committed 20s of real generation
+		vi.advanceTimersByTime(20_000);
+		await rt.emit("message_update", delta());
+		expect(rt.statusBars.get("run-limit")).toContain("20s/1m");
+		teardown();
+	});
+
+	it("pending stream time never fires the fuse: committed work under the limit stays silent", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		vi.advanceTimersByTime(1);
+		await rt.emit("message_update", delta());
+		// 50s of real generation, then a healthy-looking gap that crosses the limit with pending
+		vi.advanceTimersByTime(50_000);
+		await rt.emit("message_update", delta());
+		vi.advanceTimersByTime(30_000); // effective 80s > 60s, but only ~50s is confirmed
+		expect(rt.sentMessages).toHaveLength(0);
+		expect(rt.aborts).toHaveLength(0);
+		// a delta confirming the gap commits it; the next 1s tick fires from confirmed work
+		vi.advanceTimersByTime(1);
+		await rt.emit("message_update", delta());
+		vi.advanceTimersByTime(1_000);
+		expect(rt.sentMessages).toHaveLength(1);
+		expect(rt.aborts).toHaveLength(1);
+		teardown();
+	});
+
+	it("REGRESSION: a tool open across the watchdog nudge commits only its pre-freeze span", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		await streamFor(30_000); // 30s real work
+		await rt.emit("tool_execution_start", { toolCallId: "t", toolName: "bash", args: {} });
+		vi.advanceTimersByTime(60_000); // 1min open before the nudge
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
+		});
+		vi.advanceTimersByTime(40 * 60_000); // frozen window, tool still open
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:continuation", content: "go", display: true },
+		});
+		await rt.emit("tool_execution_end", { toolCallId: "t", result: {}, isError: false });
+		// confirmed = 30s stream + 60s pre-freeze tool span; the 40min frozen span is excluded
+		expect(rt.statusBars.get("run-limit")).toContain("1m/1m");
+		expect(rt.sentMessages).toHaveLength(1);
+		const m = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
+		expect(m).toBe(1); // 90s confirmed, frozen 40min NOT included (would read 41m)
+		teardown();
 	});
 });
 
 describe("run-limit watchdog-freeze semantics", () => {
 	it("REGRESSION: time inside the watchdog decision window (nudge → continuation) is excluded, not reset", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=70" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(30 * 60_000); // 30min real work
-			// watchdog nudge opens the decision window; its check turn burns 30min of generation
-			await rt.emit("message_start", {
-				message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
-			});
-			await streamFor(30 * 60_000);
-			// continuation closes the window: real work resumes
-			await rt.emit("message_start", {
-				message: { role: "custom", customType: "pi-watchdog:continuation", content: "keep going", display: true },
-			});
-			await streamFor(45 * 60_000); // 75min counted (nudge turn excluded) >= 70min -> fires
-			expect(rt.sentMessages).toHaveLength(1);
-			const content = rt.sentMessages[0]!.message.content as string;
-			// counted work = 30 + 45 = 75min, nudge turn's 30min excluded
-			const m75 = Number(content.match(/run for (\d+) minutes/)![1]);
-			expect(m75).toBeGreaterThanOrEqual(70);
-			expect(m75).toBeLessThanOrEqual(76);
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(30 * 60_000); // 30min real work
+		// watchdog nudge opens the decision window; its check turn burns 30min of generation
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
+		});
+		await streamFor(30 * 60_000);
+		// continuation closes the window: real work resumes
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:continuation", content: "keep going", display: true },
+		});
+		await streamFor(45 * 60_000); // 75min counted (nudge turn excluded) >= 70min -> fires
+		expect(rt.sentMessages).toHaveLength(1);
+		const content = rt.sentMessages[0]!.message.content as string;
+		// counted work = 30 + 45 = 75min, nudge turn's 30min excluded
+		const m75 = Number(content.match(/run for (\d+) minutes/)![1]);
+		expect(m75).toBeGreaterThanOrEqual(70);
+		expect(m75).toBeLessThanOrEqual(76);
+		teardown();
 	});
 
 	it("nudge does not reset accumulated work; stopped also unfreezes", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=65" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(30 * 60_000);
-			await rt.emit("message_start", {
-				message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
-			});
-			await streamFor(90 * 60_000); // frozen, no accumulation
-			await rt.emit("message_start", {
-				message: { role: "custom", customType: "pi-watchdog:stopped", content: "", display: true },
-			});
-			await streamFor(40 * 60_000); // 70min counted (frozen turn excluded) >= 65 -> fires
-			expect(rt.sentMessages).toHaveLength(1);
-			const m70 = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
-			expect(m70).toBeGreaterThanOrEqual(65);
-			expect(m70).toBeLessThanOrEqual(71);
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(30 * 60_000);
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
+		});
+		await streamFor(90 * 60_000); // frozen, no accumulation
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:stopped", content: "", display: true },
+		});
+		await streamFor(40 * 60_000); // 70min counted (frozen turn excluded) >= 65 -> fires
+		expect(rt.sentMessages).toHaveLength(1);
+		const m70 = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
+		expect(m70).toBeGreaterThanOrEqual(65);
+		expect(m70).toBeLessThanOrEqual(71);
+		teardown();
 	});
 
 	it("tool calls inside the decision window do not count", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=60" });
-		vi.useFakeTimers();
-		try {
-			await streamFor(30 * 60_000);
-			await rt.emit("message_start", {
-				message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
-			});
-			await toolFor(90 * 60_000); // frozen -> not counted
-			await rt.emit("message_start", {
-				message: { role: "custom", customType: "pi-watchdog:continuation", content: "go", display: true },
-			});
-			await streamFor(35 * 60_000); // 65min counted >= 60 -> fires
-			expect(rt.sentMessages).toHaveLength(1);
-			const m65 = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
-			expect(m65).toBeGreaterThanOrEqual(60);
-			expect(m65).toBeLessThanOrEqual(66);
-		} finally {
-			vi.useRealTimers();
-		}
+		await streamFor(30 * 60_000);
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:nudge", content: "check", display: true },
+		});
+		await toolFor(90 * 60_000); // frozen -> not counted
+		await rt.emit("message_start", {
+			message: { role: "custom", customType: "pi-watchdog:continuation", content: "go", display: true },
+		});
+		await streamFor(35 * 60_000); // 65min counted (frozen tool excluded) >= 60 -> fires
+		expect(rt.sentMessages).toHaveLength(1);
+		const m65 = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
+		expect(m65).toBeGreaterThanOrEqual(60);
+		expect(m65).toBeLessThanOrEqual(66);
+		teardown();
 	});
 });

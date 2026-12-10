@@ -2,20 +2,24 @@
  * pi-extension-run-limit
  *
  * One job: when an exchange accumulates more than `maxrun` minutes of LLM WORK time, interrupt it
- * once with a plain steer message that forces the AI to re-examine its hypothesis or wrap up.
- * Work time = model streaming (thinking/text/toolcall deltas) + tool execution. Pure network wait
- * (TTFT, stalls between deltas) and idle time between turns do NOT count.
+ * with a plain steer message that forces the AI to re-examine its hypothesis or wrap up, aborting
+ * the stuck run if needed. Work time = model streaming (thinking/text/toolcall generation) + tool
+ * execution. Pure network wait (TTFT, dead-stream stalls) and idle time between turns do NOT count.
  *
- * Design notes:
- * - Stream time: accumulate on `message_update` deltas; each delta event timestamps "now", so gaps
- *   (network stalls) naturally contribute 0 — we count the span between consecutive deltas, and
- *   drop spans > STALL_GAP_MS as network wait.
- * - Tool time: `tool_execution_start` → `tool_execution_end`.
- * - The fuse spans the whole exchange (multiple agent runs from nudges/steers); it fires once and
- *   only a real user message re-arms it.
+ * Counting model (single 1s tick; events only maintain liveness markers, never write time):
+ * - workMs   confirmed work: exact tool spans (event start→end) + settled stream spans.
+ * - pending  unconfirmed stream time of the current inter-delta gap; a delta or stream end
+ *            confirms it (commits into workMs), a gap over STALL_GAP_MS voids it (set to 0).
+ * - The fuse fires from CONFIRMED work only: workMs + the open tool span (so hung tools with no
+ *            end event still trip it). Pending NEVER fires the fuse — a dead stream's pending is
+ *            voided at STALL_GAP_MS, so firing on pending would abort on pure network wait.
+ * - TTFT is excluded: stream counting arms on the first content delta, not on stream start.
+ * - Fires at most 2 times per exchange: first after maxrun of net work, second after another
+ *            maxrun of net work. A real user message resets everything.
  *
- * Trigger evidence: real exchange durations sit at p90 ≈ 12–19 min, max 77 min; only ~7% pass 20 min,
- * so maxrun=20 never interrupts healthy work but catches runaway exchanges.
+ * Why no threshold lower than 60s: research shows multi-second gaps are usually server-side work
+ * (prefill–decode interference, reasoning summaries arriving seconds apart, tool-arg generation),
+ * not network. Only the implausible tail (dead connections) is treated as a stall.
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -54,29 +58,46 @@ const skippedToolCalls = new Set<string>();
 const OVERRUN_CUSTOM_TYPE = "run-limit-overrun";
 
 /**
- * A gap between consecutive stream deltas longer than this is network wait, not model work.
- * Real generation emits deltas far more often than every 10s; stalls in real sessions hit 30s+.
+ * A gap between consecutive stream deltas longer than this is a dead stream (network stall),
+ * not model work: the gap's pending time is voided. Deliberately high — documented model-side
+ * pauses (reasoning summaries, tool-arg generation, server prefill interference) stay counted.
  */
-const STALL_GAP_MS = 10_000;
+const STALL_GAP_MS = 60_000;
+
+/** Timer tick. Worst-case fire latency after a crossing; short enough for a 20min fuse. */
+const TICK_MS = 1_000;
+
+/** Max fuse fires per exchange (each after maxrun of net work since the previous fire). */
+const MAX_FIRES = 2;
 
 export default function runLimitExtension(pi: ExtensionAPI): void {
 	let cfg: RunLimitConfig | undefined;
-	/** Accumulated work ms of the current exchange; null while idle. */
+	/** Confirmed work ms of the current exchange; null while idle (no work seen yet). */
 	let workMs: number | null = null;
-	/** Set once an exchange has fired, so a 3-hour exchange gets exactly one interrupt. */
-	let firedThisExchange = false;
-	/** Timestamp of the last counted stream delta, for gap-based accumulation. */
+	/** Unconfirmed stream ms of the current inter-delta gap. */
+	let pendingMs = 0;
+	/** Timestamp of the last stream delta; armed stream only. */
 	let lastStreamTick: number | null = null;
-	/** Open tool execution start time, for tool-time accumulation. */
+	/** Open non-delegation tool execution start time; null when no tool is open. */
 	let toolStartedAt: number | null = null;
-	/** Watchdog decision window (nudge → continuation/stopped): stream+tool time is frozen, not reset. */
+	/** Fires used this exchange; a real user message resets. */
+	let fires = 0;
+	/** effective reading at the last fire; the next fire needs maxrun of net work past it. */
+	let lastFireMark = 0;
+	/** Watchdog decision window (nudge → continuation/stopped): counting is frozen, not reset. */
 	let watchdogFrozen = false;
+	/** The 1s tick; started at session_start, runs for the whole session. */
+	let tick: ReturnType<typeof setInterval> | undefined;
+	/** Last tick timestamp, for dt. */
+	let lastTickAt = 0;
 
 	function resetExchange(): void {
 		workMs = null;
-		firedThisExchange = false;
+		pendingMs = 0;
 		lastStreamTick = null;
 		toolStartedAt = null;
+		fires = 0;
+		lastFireMark = 0;
 		watchdogFrozen = false;
 		skippedToolCalls.clear();
 	}
@@ -85,56 +106,87 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		return min >= 1 ? `${Math.floor(min)}m` : `${Math.round(min * 60)}s`;
 	}
 
+	/** Work time the fuse may act on: committed spans + the open tool span (hung tools included). */
+	function confirmedMs(): number {
+		return (workMs ?? 0) + (toolStartedAt !== null ? Date.now() - toolStartedAt : 0);
+	}
+
+	function displayMs(): number {
+		return confirmedMs() + pendingMs;
+	}
+
 	function updateStatus(ctx: ExtensionContext | undefined): void {
 		if (!ctx) return;
 		try {
-			if (!cfg || cfg.maxrunMinutes === 0 || workMs === null) {
+			if (!cfg || cfg.maxrunMinutes === 0 || displayMs() === 0) {
 				ctx.ui.setStatus(STATUS_KEY, undefined);
 				return;
 			}
-			const elapsedMin = workMs / 60000;
-			const armed = firedThisExchange ? " fired" : "";
-			ctx.ui.setStatus(STATUS_KEY, `⏱ ${fmt(elapsedMin)}/${fmt(cfg.maxrunMinutes)}${armed}`);
+			const armed = fires > 0 ? " fired" : "";
+			ctx.ui.setStatus(STATUS_KEY, `⏱ ${fmt(displayMs() / 60000)}/${fmt(cfg.maxrunMinutes)}${armed}`);
 		} catch {
 			// No-UI setups like print mode: ignore
 		}
 	}
 
-	/** Count stream work since the last tick; gaps > STALL_GAP_MS are network wait, dropped. */
-	function countStreamTime(now: number): void {
-		if (lastStreamTick !== null && workMs !== null) {
-			const gap = now - lastStreamTick;
-			if (gap <= STALL_GAP_MS) workMs += gap;
-		}
-		lastStreamTick = now;
+	/** Commit the pending gap into confirmed work (a delta or stream end confirmed it). */
+	function commitPending(): void {
+		if (pendingMs <= 0) return;
+		if (workMs === null) workMs = 0;
+		workMs += pendingMs;
+		pendingMs = 0;
 	}
 
-	/** Check the fuse; fires at most once per exchange. */
-	function checkFuse(ctx: ExtensionContext | undefined): void {
-		if (!cfg || cfg.maxrunMinutes === 0 || firedThisExchange || workMs === null) return;
-		const elapsedMin = workMs / 60000;
-		if (elapsedMin < cfg.maxrunMinutes) {
-			updateStatus(ctx);
-			return;
+	function tickOnce(): void {
+		const now = Date.now();
+		const dt = now - lastTickAt;
+		lastTickAt = now;
+		if (!cfg || cfg.maxrunMinutes === 0 || watchdogFrozen) return;
+		if (lastStreamTick !== null) {
+			const gap = now - lastStreamTick;
+			if (gap <= STALL_GAP_MS) pendingMs += dt;
+			else pendingMs = 0; // dead stream: void the whole gap's pending time
 		}
-		firedThisExchange = true;
-		updateStatus(ctx);
+		// Fire decision from confirmed work only — pending is excluded (see header note).
+		if (fires < MAX_FIRES) {
+			const confirmed = confirmedMs();
+			if (confirmed - lastFireMark >= cfg.maxrunMinutes * 60_000) {
+				fires++;
+				lastFireMark = confirmed;
+				try {
+					ctxAbort();
+					pi.sendMessage(
+						{
+							customType: OVERRUN_CUSTOM_TYPE,
+							content: overrunText(Math.floor(confirmed / 60000), cfg.maxrunMinutes, cfg.message),
+							display: true,
+						},
+						{ triggerTurn: true, deliverAs: "steer" },
+					);
+				} catch {
+					// A stale session makes every pi call throw; the fuse just stays spent for this fire.
+				}
+			}
+		}
+		updateStatus(currentCtx);
+	}
+
+	/** Abort needs a live ctx; event handlers each get one, the tick does not. */
+	let currentCtx: ExtensionContext | undefined;
+	function ctxAbort(): void {
 		try {
-			pi.sendMessage(
-				{
-					customType: OVERRUN_CUSTOM_TYPE,
-					content: overrunText(Math.floor(elapsedMin), cfg.maxrunMinutes, cfg.message),
-					display: true,
-				},
-				{ triggerTurn: true, deliverAs: "steer" },
+			currentCtx?.abort();
+			currentCtx?.ui.notify(
+				`run-limit: work time exceeded ${cfg?.maxrunMinutes}m, run aborted and re-examine notice sent`,
+				"warning",
 			);
-			ctx?.ui.notify(`run-limit: work time exceeded ${cfg.maxrunMinutes}m, re-examine notice sent`, "warning");
 		} catch {
-			// A stale session makes every pi call throw; the fuse just stays spent for this exchange.
+			// Stale session: nothing to abort into.
 		}
 	}
 
 	pi.on("session_start", (_event, ctx) => {
+		currentCtx = ctx;
 		const loaded = loadEnvConfig();
 		if (loaded.error) {
 			ctx.ui.notify(`run-limit: ${loaded.error}`, "error");
@@ -143,75 +195,86 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 			cfg = loaded.config;
 		}
 		resetExchange();
+		lastTickAt = Date.now();
+		if (tick) clearInterval(tick);
+		tick = setInterval(tickOnce, TICK_MS);
+		tick.unref?.();
+		tickOnce(); // evaluate once immediately so tests via advanceTimersByTime(1) see state
 		updateStatus(ctx);
 	});
 
-	// Stream deltas ARE model work (thinking, text, toolcall generation). We accumulate the span
-	// between consecutive deltas; network stalls and TTFT (first delta of a message) add nothing.
+	// Stream deltas are liveness markers. First delta arms stream counting (TTFT excluded);
+	// each delta confirms the previous gap's pending time. No time is written here.
 	pi.on("message_update", (event) => {
-		if (!cfg || cfg.maxrunMinutes === 0 || firedThisExchange || watchdogFrozen) return;
+		if (!cfg || cfg.maxrunMinutes === 0) return;
 		const ev = event.assistantMessageEvent;
 		if (!ev) return;
 		if (ev.type === "start") {
-			// New LLM response begins: close any previous tick so TTFT is not counted.
-			lastStreamTick = null;
+			lastStreamTick = null; // TTFT: nothing counts until the first content delta
+			pendingMs = 0;
 			return;
 		}
 		if (ev.type === "done" || ev.type === "error") {
-			countStreamTime(Date.now());
+			commitPending();
 			lastStreamTick = null;
 			return;
 		}
-		if (workMs === null) workMs = 0;
-		countStreamTime(Date.now());
+		// Content delta: if this is the first, arm; otherwise confirm the gap that just ended.
+		if (lastStreamTick === null) {
+			pendingMs = 0;
+		} else {
+			commitPending();
+		}
+		lastStreamTick = Date.now();
 	});
 
-	// Tool execution IS work (including shell command waits): count wall time start→end.
+	// Tool execution is work with exact event boundaries: start→end span is added once, on end.
 	pi.on("tool_execution_start", (event) => {
 		if (isDelegationWait(event.toolName, event.args)) {
 			skippedToolCalls.add(event.toolCallId);
 			return;
 		}
-		if (!cfg || cfg.maxrunMinutes === 0 || firedThisExchange || watchdogFrozen) return;
-		if (workMs === null) workMs = 0;
+		if (!cfg || cfg.maxrunMinutes === 0 || watchdogFrozen) return;
 		toolStartedAt = Date.now();
-		// A tool call starting also closes any open stream tick.
-		if (lastStreamTick !== null) {
-			countStreamTime(toolStartedAt);
-			lastStreamTick = null;
-		}
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
 		const skipped = skippedToolCalls.delete(event.toolCallId);
 		if (skipped) return;
-		if (watchdogFrozen) {
-			toolStartedAt = null;
-			return;
-		}
+		// A tool open across the freeze was already committed at nudge time; toolStartedAt is null.
 		if (toolStartedAt === null) return;
-		if (workMs !== null && !firedThisExchange) workMs += Date.now() - toolStartedAt;
+		if (workMs === null) workMs = 0;
+		workMs += Date.now() - toolStartedAt;
 		toolStartedAt = null;
-		if (firedThisExchange) return;
-		checkFuse(ctx);
+		updateStatus(ctx);
 	});
 
-	// Fuse checkpoint after each finished assistant message (covers thinking-only stretches that
-	// end without tools). Same-exchange runs continue accumulating; only a real user message resets.
+	// Fuse checkpoint after each finished assistant message: covers streams that end mid-budget
+	// so the status/fuse reflects the committed total promptly. Same-exchange runs continue
+	// accumulating; only a real user message resets.
 	pi.on("message_end", (event, ctx) => {
-		if (event.message.role !== "assistant" || watchdogFrozen) return;
-		if (firedThisExchange) return;
-		checkFuse(ctx);
+		if (event.message.role !== "assistant") return;
+		updateStatus(ctx);
 	});
 
 	// A real user message resets the exchange. Custom messages we sent ourselves must not.
-	// Watchdog messages mark the decision window: nudge freezes counting (its check turn is watchdog
-	// overhead, not task work); continuation/stopped end the freeze. Accumulated workMs is kept.
+	// Watchdog messages mark the decision window: nudge freezes counting (its check turn is
+	// watchdog overhead, not task work); continuation/stopped/fold end the freeze.
 	pi.on("message_start", (event, ctx) => {
+		currentCtx = ctx;
 		if (event.message.role === "custom") {
 			const ct = (event.message as { customType?: string }).customType;
-			if (ct === "pi-watchdog:nudge") watchdogFrozen = true;
-			else if (ct === "pi-watchdog:continuation" || ct === "pi-watchdog:stopped" || ct === "pi-watchdog:fold")
+			if (ct === "pi-watchdog:nudge") {
+				watchdogFrozen = true;
+				// An open tool's pre-freeze elapsed time is real work: commit it now. Nulling
+				// toolStartedAt also makes its later end event a no-op, so the frozen span
+				// (watchdog overhead, not task work) never lands in workMs.
+				if (toolStartedAt !== null) {
+					if (workMs === null) workMs = 0;
+					workMs += Date.now() - toolStartedAt;
+					toolStartedAt = null;
+				}
+			} else if (ct === "pi-watchdog:continuation" || ct === "pi-watchdog:stopped" || ct === "pi-watchdog:fold")
 				watchdogFrozen = false;
 			return;
 		}
