@@ -23,8 +23,9 @@
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { loadEnvConfig, loopText, overrunText, type RunLimitConfig } from "./config";
+import { CONTROL_TOOLS, loadEnvConfig, loopText, overrunText, type RunLimitConfig, toolLoopText } from "./config";
 import { ThinkingLoopDetector } from "./loopdetect";
+import { canonicalizeArgs, hashResult, ToolLoopDetector } from "./toolloop";
 
 /** Status-bar key (only shown while a run is live and armed; never fights another extension's line). */
 const STATUS_KEY = "run-limit";
@@ -74,6 +75,9 @@ const MAX_FIRES = 2;
 /** Custom message type for the loop breaker's steer (loop breaker has its own latch). */
 const LOOP_CUSTOM_TYPE = "run-limit-loop";
 
+/** Custom message type for the repeated-call breaker (its own latch, same exchange semantics). */
+const TOOL_LOOP_CUSTOM_TYPE = "run-limit-tool-loop";
+
 export default function runLimitExtension(pi: ExtensionAPI): void {
 	let cfg: RunLimitConfig | undefined;
 	/** Confirmed work ms of the current exchange; null while idle (no work seen yet). */
@@ -94,6 +98,14 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 	let loopDetector: ThinkingLoopDetector | null = null;
 	/** Fires used by the loop breaker this exchange (its own latch, independent of the fuse). */
 	let loopFires = 0;
+	/** Repeated-identical-call detector; reset on a real user message, latched per exchange. */
+	let toolLoop = new ToolLoopDetector();
+	/** Monotonic round counter: parallel duplicates inside one assistant message count once. */
+	let toolRound = 0;
+	/** Calls in flight (start seen, end not yet); keyed by toolCallId. */
+	const inFlight = new Map<string, { name: string; argsKey: string; round: number }>();
+	/** Fires used by the call-loop breaker this exchange (its own latch). */
+	let toolLoopFires = 0;
 	/** The 1s tick; started at session_start, runs for the whole session. */
 	let tick: ReturnType<typeof setInterval> | undefined;
 	/** Last tick timestamp, for dt. */
@@ -109,6 +121,10 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		watchdogFrozen = false;
 		loopDetector = null;
 		loopFires = 0;
+		toolLoop = new ToolLoopDetector();
+		toolRound = 0;
+		inFlight.clear();
+		toolLoopFires = 0;
 		skippedToolCalls.clear();
 	}
 
@@ -200,7 +216,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		const loaded = loadEnvConfig();
 		if (loaded.error) {
 			ctx.ui.notify(`run-limit: ${loaded.error}`, "error");
-			cfg = { maxrunMinutes: 0, maxrep: 0 };
+			cfg = { maxrunMinutes: 0, maxrep: 0, maxcall: 0 };
 		} else {
 			cfg = loaded.config;
 		}
@@ -223,6 +239,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 			lastStreamTick = null; // TTFT: nothing counts until the first content delta
 			pendingMs = 0;
 			loopDetector = cfg.maxrep > 0 && loopFires < 1 ? new ThinkingLoopDetector(cfg.maxrep) : null;
+			toolRound++; // every new assistant message starts a new call round
 			return;
 		}
 		if (ev.type === "done" || ev.type === "error") {
@@ -270,13 +287,21 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 			skippedToolCalls.add(event.toolCallId);
 			return;
 		}
+		inFlight.set(event.toolCallId, {
+			name: event.toolName,
+			argsKey: canonicalizeArgs(event.args),
+			round: toolRound,
+		});
 		if (!cfg || cfg.maxrunMinutes === 0 || watchdogFrozen) return;
 		toolStartedAt = Date.now();
 	});
 
 	pi.on("tool_execution_end", (event, ctx) => {
 		const skipped = skippedToolCalls.delete(event.toolCallId);
+		const flight = inFlight.get(event.toolCallId);
+		inFlight.delete(event.toolCallId);
 		if (skipped) return;
+		if (flight) checkToolLoop(event, flight, ctx);
 		// A tool open across the freeze was already committed at nudge time; toolStartedAt is null.
 		if (toolStartedAt === null) return;
 		if (workMs === null) workMs = 0;
@@ -284,6 +309,44 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		toolStartedAt = null;
 		updateStatus(ctx);
 	});
+
+	/** Abort + steer once the same call repeats with identical output (stuck retry loop). */
+	function checkToolLoop(
+		event: { toolName: string; result: unknown; isError: boolean },
+		flight: { name: string; argsKey: string; round: number },
+		ctx: ExtensionContext | undefined,
+	): void {
+		if (!cfg || cfg.maxcall === 0 || toolLoopFires > 0) return;
+		if (CONTROL_TOOLS.has(event.toolName)) return;
+		// Same call with a DIFFERENT error flag is progress (retry now failing or now succeeding),
+		// so it cannot extend the run — the detector compares isError too.
+		const runLen = toolLoop.observe(
+			flight.name,
+			flight.argsKey,
+			hashResult(event.result),
+			event.isError === true,
+			flight.round,
+		);
+		// Identical error results are pure waste earlier than identical success results
+		// (calibration: every identical-error run >= 3 was a true loop).
+		const threshold = event.isError ? Math.max(cfg.maxcall - 1, 2) : cfg.maxcall;
+		if (runLen < threshold) return;
+		toolLoopFires++;
+		try {
+			ctx?.abort();
+			pi.sendMessage(
+				{
+					customType: TOOL_LOOP_CUSTOM_TYPE,
+					content: toolLoopText(flight.name, runLen, cfg.message),
+					display: true,
+				},
+				{ triggerTurn: true, deliverAs: "steer" },
+			);
+			ctx?.ui.notify(`run-limit: repeated identical "${flight.name}" call x${runLen}, aborted`, "warning");
+		} catch {
+			// Stale session: the abort already happened or nothing was running.
+		}
+	}
 
 	// Fuse checkpoint after each finished assistant message: covers streams that end mid-budget
 	// so the status/fuse reflects the committed total promptly. Same-exchange runs continue

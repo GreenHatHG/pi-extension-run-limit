@@ -14,11 +14,25 @@ export const DEFAULT_MAXRUN_MINUTES = 30;
  * Calibrated on ~11.5k real thinking blocks: healthy p99 = 3 repeats, stuck floor = 6. */
 export const DEFAULT_MAXREP = 6;
 
+/** Consecutive identical tool calls (same args AND byte-identical results) that count as a stuck
+ * call loop (0 disables the call-loop breaker). Calibrated on the full local session corpus
+ * (2,380 sessions): healthy per-session max run p99 = 3, every identical-result run >= 4 was a
+ * genuine stuck loop (7/7 inspected, zero false positives). Identical error results fire one
+ * earlier: every identical-error run >= 3 was a true loop. */
+export const DEFAULT_MAXCALL = 4;
+
+/** Tools whose repeats are the watchdog's designed control flow, not a stuck loop (they fire
+ * 21/31 corpus false positives at N=3; max observed by-design run: 45). */
+export const CONTROL_TOOLS = new Set(["stop_watchdog", "watchdog_decide"]);
+
 export interface RunLimitConfig {
 	/** Master switch: 0 minutes disables everything. */
 	maxrunMinutes: number;
 	/** Stuck-thinking-loop threshold: repeats of one sentence that abort the stream (0 = off). */
 	maxrep: number;
+	/** Repeated-identical-call threshold: consecutive calls with same args and identical results
+	 * that abort the exchange (0 = off). Identical error results fire one call earlier. */
+	maxcall: number;
 	/** Optional extra order glued after the fixed overrun line (same idea as watchdog's message=). */
 	message?: string;
 }
@@ -26,11 +40,12 @@ export interface RunLimitConfig {
 export const DEFAULT_CONFIG: RunLimitConfig = {
 	maxrunMinutes: DEFAULT_MAXRUN_MINUTES,
 	maxrep: DEFAULT_MAXREP,
+	maxcall: DEFAULT_MAXCALL,
 };
 
 export type ParsedConfig = { ok: true; config: RunLimitConfig } | { ok: false; error: string };
 
-const KNOWN_KEYS = "maxrun/maxrep/message";
+const KNOWN_KEYS = "maxrun/maxrep/maxcall/message";
 
 /** Strict parser shared by the env var and any future command args. */
 export function parseRunLimitConfig(raw: string): ParsedConfig {
@@ -57,6 +72,13 @@ export function parseRunLimitConfig(raw: string): ParsedConfig {
 					error: `maxrep value "${value}" is not a whole number, e.g. maxrep=6 (0 disables)`,
 				};
 			config.maxrep = parseInt(value, 10);
+		} else if (key === "maxcall") {
+			if (!/^\d+$/.test(value))
+				return {
+					ok: false,
+					error: `maxcall value "${value}" is not a whole number, e.g. maxcall=4 (0 disables)`,
+				};
+			config.maxcall = parseInt(value, 10);
 		} else if (key === "message") {
 			const joined = [value, ...tokens.slice(i + 1)].filter(Boolean).join(" ").trim();
 			config.message = joined || undefined;
@@ -80,11 +102,21 @@ export function loadEnvConfig(env: NodeJS.ProcessEnv = process.env): { config?: 
 	const raw = env.PI_RUN_LIMIT;
 	if (raw === undefined || raw.trim() === "") return { config: { ...DEFAULT_CONFIG } };
 	const lowered = raw.trim().toLowerCase();
-	if (lowered === "0" || lowered === "false") return { config: { maxrunMinutes: 0, maxrep: 0 } };
+	if (lowered === "0" || lowered === "false") return { config: { maxrunMinutes: 0, maxrep: 0, maxcall: 0 } };
 	if (lowered === "1" || lowered === "true") return { config: { ...DEFAULT_CONFIG } };
 	const parsed = parseRunLimitConfig(raw);
 	if (!parsed.ok) return { error: parsed.error };
 	return { config: parsed.config };
+}
+
+/** The fixed call-loop-break line; message= only adds to it, never replaces it. */
+export function toolLoopText(toolName: string, runLen: number, extra?: string): string {
+	const line =
+		`[Automated tool-call-loop breaker — not user input] You have made ${runLen} consecutive identical "${toolName}" calls with identical output. ` +
+		"The result will not change on a retry. Do not call it again. " +
+		"Change the approach: fix the arguments (e.g. a missing url/query/offset), use a different tool or source, or wrap up and deliver what you have. " +
+		"If the information is unavailable, say so and finish the task with what you already collected.";
+	return extra ? `${line}\n\nTask instruction: ${extra}` : line;
 }
 
 /** The fixed loop-break line; message= only adds to it, never replaces it. */

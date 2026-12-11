@@ -1,17 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
+	DEFAULT_MAXCALL,
 	DEFAULT_MAXREP,
 	DEFAULT_MAXRUN_MINUTES,
 	loadEnvConfig,
 	loopText,
 	overrunText,
 	parseRunLimitConfig,
+	toolLoopText,
 } from "../src/config";
 
 describe("parseRunLimitConfig", () => {
 	it("empty input gives defaults", () => {
 		const r = parseRunLimitConfig("");
-		expect(r.ok && r.config).toEqual({ maxrunMinutes: DEFAULT_MAXRUN_MINUTES, maxrep: DEFAULT_MAXREP });
+		expect(r.ok && r.config).toEqual({
+			maxrunMinutes: DEFAULT_MAXRUN_MINUTES,
+			maxrep: DEFAULT_MAXREP,
+			maxcall: DEFAULT_MAXCALL,
+		});
 	});
 
 	it("maxrun=30 sets minutes", () => {
@@ -46,11 +52,23 @@ describe("parseRunLimitConfig", () => {
 		expect(r0.ok && r0.config.maxrep).toBe(0);
 		expect(parseRunLimitConfig("maxrep=abc").ok).toBe(false);
 	});
+
+	it("maxcall parses; 0 is kept as the disable value", () => {
+		const r6 = parseRunLimitConfig("maxcall=6");
+		const r0 = parseRunLimitConfig("maxcall=0");
+		expect(r6.ok && r6.config.maxcall).toBe(6);
+		expect(r0.ok && r0.config.maxcall).toBe(0);
+		expect(parseRunLimitConfig("maxcall=abc").ok).toBe(false);
+	});
 });
 
 describe("loadEnvConfig", () => {
 	it("unset env gives defaults", () => {
-		expect(loadEnvConfig({}).config).toEqual({ maxrunMinutes: DEFAULT_MAXRUN_MINUTES, maxrep: DEFAULT_MAXREP });
+		expect(loadEnvConfig({}).config).toEqual({
+			maxrunMinutes: DEFAULT_MAXRUN_MINUTES,
+			maxrep: DEFAULT_MAXREP,
+			maxcall: DEFAULT_MAXCALL,
+		});
 	});
 
 	it("0/false disables", () => {
@@ -81,6 +99,20 @@ describe("loopText", () => {
 
 	it("appends the extra order when given", () => {
 		expect(loopText(6, "focus")).toContain("Task instruction: focus");
+	});
+});
+
+describe("toolLoopText", () => {
+	it("names the tool, the run length, and demands an approach change", () => {
+		const t = toolLoopText("get_search_content", 4);
+		expect(t).toContain("4 consecutive identical");
+		expect(t).toContain('"get_search_content"');
+		expect(t).toContain("Do not call it again");
+		expect(t).toContain("[Automated tool-call-loop breaker");
+	});
+
+	it("appends the extra order when given", () => {
+		expect(toolLoopText("bash", 4, "focus")).toContain("Task instruction: focus");
 	});
 });
 

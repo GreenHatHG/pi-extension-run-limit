@@ -353,6 +353,128 @@ describe("stuck thinking-loop breaker", () => {
 	});
 });
 
+describe("repeated identical tool-call breaker", () => {
+	/** One completed tool call: start → end with the given result. Unique ids per call. */
+	let callSeq = 0;
+	async function toolCall(opts: { name?: string; args?: unknown; result?: unknown; isError?: boolean }) {
+		callSeq++;
+		const id = `call-${callSeq}`;
+		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
+		await rt.emit("tool_execution_start", {
+			toolCallId: id,
+			toolName: opts.name ?? "get_search_content",
+			args: opts.args ?? {},
+		});
+		await rt.emit("tool_execution_end", {
+			toolCallId: id,
+			toolName: opts.name ?? "get_search_content",
+			result: opts.result ?? "same doc text",
+			isError: opts.isError ?? false,
+		});
+		await rt.emit("message_update", { type: "done", assistantMessageEvent: { type: "done" } });
+	}
+
+	it("REGRESSION (2026-12-10 pi-kit research session): 13 identical get_search_content calls abort and steer", async () => {
+		// The real incident: 7 minutes of the same paginated fetch returning the same doc
+		// header, identical args {responseId}, byte-identical results.
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		for (let i = 0; i < 13; i++) {
+			await toolCall({ args: { responseId: "mxhjjij5owyt1h" }, result: "# Extensions doc body" });
+		}
+		expect(rt.aborts).toHaveLength(1);
+		expect(rt.sentMessages).toHaveLength(1);
+		const { message, options } = rt.sentMessages[0]!;
+		expect(message.customType).toBe("run-limit-tool-loop");
+		expect(message.content).toContain("[Automated tool-call-loop breaker");
+		expect(message.content).toContain('"get_search_content"');
+		expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
+		teardown();
+	});
+
+	it("fires one call earlier on identical error results (calibrated: error loops are pure waste)", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		for (let i = 0; i < 3; i++) {
+			await toolCall({ name: "fetch_content", args: { mode: "raw" }, result: "Error: No URL provided", isError: true });
+		}
+		expect(rt.aborts).toHaveLength(1);
+		expect(rt.sentMessages).toHaveLength(1);
+		teardown();
+	});
+
+	it("identical args with DIFFERING results never fire (legit bash exploration re-runs)", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		for (let i = 0; i < 20; i++) {
+			await toolCall({ name: "bash", args: { command: "grep -rn pattern src" }, result: `match ${i}` });
+		}
+		expect(rt.aborts).toHaveLength(0);
+		expect(rt.sentMessages).toHaveLength(0);
+		teardown();
+	});
+
+	it("healthy non-consecutive repeats never fire (re-read after edit is fine)", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		for (let i = 0; i < 6; i++) {
+			await toolCall({ name: "read", args: { path: "src/index.ts" }, result: "file body" });
+			await toolCall({ name: "bash", args: { command: "git diff HEAD" }, result: "diff text" });
+		}
+		expect(rt.aborts).toHaveLength(0);
+		expect(rt.sentMessages).toHaveLength(0);
+		teardown();
+	});
+
+	it("control tools (watchdog decide/stop) never fire even on identical repeats", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		for (let i = 0; i < 8; i++) {
+			await toolCall({ name: "watchdog_decide", args: { decision: "continue" }, result: "ok" });
+		}
+		expect(rt.aborts).toHaveLength(0);
+		expect(rt.sentMessages).toHaveLength(0);
+		teardown();
+	});
+
+	it("a real user message re-arms the call-loop breaker", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=30" });
+		for (let i = 0; i < 4; i++) {
+			await toolCall({ args: { responseId: "x" }, result: "doc" });
+		}
+		expect(rt.sentMessages).toHaveLength(1);
+		await rt.emit("message_start", {
+			message: { role: "user", content: [{ type: "text", text: "try fetching again" }] },
+		});
+		for (let i = 0; i < 4; i++) {
+			await toolCall({ args: { responseId: "x" }, result: "doc" });
+		}
+		expect(rt.sentMessages).toHaveLength(2);
+		expect(rt.aborts).toHaveLength(2);
+		teardown();
+	});
+
+	it("maxcall=0 disables the call-loop breaker", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=30 maxcall=0" });
+		for (let i = 0; i < 10; i++) {
+			await toolCall({ args: { responseId: "x" }, result: "doc" });
+		}
+		expect(rt.aborts).toHaveLength(0);
+		expect(rt.sentMessages).toHaveLength(0);
+		teardown();
+	});
+
+	it("the fuse and the call-loop breaker latch independently", async () => {
+		// the loop breaker fires once per exchange even while the fuse still has budget
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		for (let i = 0; i < 4; i++) {
+			await toolCall({ args: { responseId: "x" }, result: "doc" });
+		}
+		expect(rt.sentMessages).toHaveLength(1);
+		for (let i = 0; i < 4; i++) {
+			await toolCall({ args: { responseId: "x" }, result: "doc" });
+		}
+		// second run latched (one per exchange), and the few seconds of tool time never hit 1min
+		expect(rt.sentMessages).toHaveLength(1);
+		teardown();
+	});
+});
+
 describe("run-limit watchdog-freeze semantics", () => {
 	it("REGRESSION: time inside the watchdog decision window (nudge → continuation) is excluded, not reset", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=70" });

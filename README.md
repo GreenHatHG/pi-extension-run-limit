@@ -17,6 +17,29 @@ Coding agents fail slow: a debugging exchange can grind for 30–80 minutes afte
   - text forces a checkpoint: state the current root-cause hypothesis (file:line) + the single cheapest test, wrap up if done, and never start a new line of investigation without stating why.
 - Fires at most twice per exchange. Only a new real user message resets the clock.
 
+### Repeated-identical-call breaker
+
+A third tripwire for a third failure mode: the model makes the SAME tool call over and over and
+gets the same output every time (real case: 13 consecutive `get_search_content` calls with
+identical args and byte-identical results, 7 minutes wasted — its thinking stayed varied, so the
+thinking-loop breaker could not see it).
+
+- Fires when one `(tool name + canonically identical arguments)` call repeats **4 times
+  consecutively AND all results are byte-identical**. Identical **error** results fire one
+  call earlier (3): every identical-error run >= 3 in the corpus was a pure retry loop.
+- The identical-result requirement is calibrated, not cosmetic: identical args with differing
+  results are legitimate exploration (one real session re-ran the same bash command 18x while
+  its output evolved). Result identity kills every such false positive.
+- Calibrated on the full local session corpus (2,380 sessions / ~947 MB, streaming scan):
+  healthy per-session max identical run p99 = 3; every identical-result run >= 4 was a genuine
+  stuck loop (7/7 manually inspected, zero false positives).
+- Watchdog control tools (`stop_watchdog`, `watchdog_decide`) repeat by design and are
+  excluded (they alone account for 21/31 corpus false positives at N=3, max by-design run 45).
+- Parallel duplicate calls inside ONE assistant message count as a single decision, never as
+  repeats. Delegation calls (`spawn_sub` etc. and the `tmux wait-for` wait) are excluded.
+- Own latch once per exchange, reset on a real user message — same shape as `maxrep`.
+  `maxcall=0` disables it.
+
 ### Stuck-thinking-loop breaker
 
 A second, faster tripwire for a different failure mode: the model stuck repeating the same
@@ -48,10 +71,12 @@ PI_RUN_LIMIT=1                                # defaults (maxrun=30, maxrep=6)
 PI_RUN_LIMIT="maxrun=30"                      # 30 minutes
 PI_RUN_LIMIT="maxrun=15 message=focus on the diff"
 PI_RUN_LIMIT="maxrun=30 maxrep=8"             # raise the loop threshold; maxrep=0 disables it
+PI_RUN_LIMIT="maxrun=30 maxcall=6"            # raise the repeat-call threshold; maxcall=0 disables it
 ```
 
 Keys: `maxrun` (whole minutes, `0` disables), `maxrep` (stuck-thinking-loop threshold, `0`
-disables), `message` (extra order glued after the fixed trigger line).
+disables), `maxcall` (repeated-identical-call threshold, `0` disables), `message` (extra order
+glued after the fixed trigger line).
 
 Daily driver together with the watchdog:
 
