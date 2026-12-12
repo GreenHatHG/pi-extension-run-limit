@@ -1,6 +1,6 @@
 ---
 created_at: 2026-12-10
-updated_at: 2026-12-10
+updated_at: 2026-12-12
 topic: pi-extension-run-limit-tool-call-loop-breaker
 status: resolved
 affected_modules: [pi-extension-run-limit]
@@ -23,13 +23,14 @@ A pi web-research sub-agent (2026-12-10, pi-kit) made 13 consecutive `get_search
   - **Failure Reason**: results can be tens of KB; hash (sha256, first 16 hex) keeps comparison O(1).
 - **Gotcha**: `Map.delete()` returns a boolean, not the deleted value — using its return as the stored entry silently passes `false` into the handler (TS caught it only as a type error on a different arg).
 - **Gotcha (from adversarial verification)**: `canonicalizeArgs(undefined)` serializes as `"null"` — identical key as an explicit `null` arg (JSON.stringify(undefined) → undefined → `?? "null"`). Deterministic and harmless in practice (pi tool args are objects); do NOT "fix" by special-casing undefined unless a real collision appears.
-- **Gotcha (verification workflow)**: the independent verifier runs its own probes with `toEqual` (exact-object semantics) on the steer options — extra keys would fail. Keep the `sendMessage` options exactly `{ triggerTurn: true, deliverAs: "steer" }`.
+- **Gotcha (verification workflow)**: the independent verifier runs its own probes with `toEqual` (exact-object semantics) on the steer options — extra keys would fail. Keep the delivered `sendMessage` options exactly `{ triggerTurn: true }`.
+- **Gotcha (updated 2026-12-12)**: the steer is NOT sent inline anymore. `deliverAs: "steer"` right after `ctx.abort()` strands the message in the aborting run (see the main doc's v4 pitfall). All breakers now queue + deliver from `agent_settled`.
 - **Gotcha**: parallel duplicate toolCalls inside ONE assistant message are a single model decision. Counting each as a repeat would let one parallel batch of 4 identical calls false-fire. Handled with a monotonic "round" counter incremented on each assistant `message_update` start event; duplicates within one round never extend the run.
 - **Gotcha**: `tool_execution_end` carries no args — args must be canonicalized at `tool_execution_start` and carried in an in-flight map keyed by `toolCallId` (same pattern as the delegation-wait skip set).
 - **Gotcha**: pi emits calls/results as separate events; orphan ends (no matching start) must be ignored, and delegation-skipped ids must be checked BEFORE the in-flight map (both use the same id space).
 
 ## 3. Decision & Verified Solution
-- **Chosen Approach**: third tripwire `ToolLoopDetector` in `src/toolloop.ts`, wired in `src/index.ts` at `tool_execution_start`/`tool_execution_end`. Fires when one `(toolName, canonicalized-args)` call repeats N times CONSECUTIVELY and all N results are byte-identical. N = `maxcall` (default 4); identical ERROR results fire one earlier (3) — every identical-error run >= 3 in the corpus was a true loop. Latch once per exchange, reset on a real user message, steer via `deliverAs: "steer"` + `triggerTurn: true`, customType `run-limit-tool-loop`. Excludes `CONTROL_TOOLS` (`stop_watchdog`, `watchdog_decide`) and delegation waits.
+- **Chosen Approach**: third tripwire `ToolLoopDetector` in `src/toolloop.ts`, wired in `src/index.ts` at `tool_execution_start`/`tool_execution_end`. Fires when one `(toolName, canonicalized-args)` call repeats N times CONSECUTIVELY and all N results are byte-identical. N = `maxcall` (default 4); identical ERROR results fire one earlier (3) — every identical-error run >= 3 in the corpus was a true loop. Latch once per exchange, reset on a real user message, steer queued on fire and delivered after `agent_settled` with `{ triggerTurn: true }` (see main doc v4), customType `run-limit-tool-loop`. Excludes `CONTROL_TOOLS` (`stop_watchdog`, `watchdog_decide`) and delegation waits.
 - **Calibration data (full local corpus, streaming scan, no sampling: 2,380 sessions / 147 projects / 427k lines / ~947 MB)**:
   - Healthy per-session max consecutive identical-args run: p50=1, p95=2, p99=3, p99.5=4, max=45 (control tool).
   - Identical-args runs >= 2: 298 total; among runs >= 3, identical-result vs differing = 28 vs 2 — result identity separates hardest at the tail.
