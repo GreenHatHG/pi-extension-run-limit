@@ -90,6 +90,8 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 	let toolStartedAt: number | null = null;
 	/** Fires used this exchange; a real user message resets. */
 	let fires = 0;
+	/** Steers waiting for the aborted run to settle; delivered on agent_settled. */
+	const pendingSteers: Array<{ customType: string; content: string }> = [];
 	/** effective reading at the last fire; the next fire needs maxrun of net work past it. */
 	let lastFireMark = 0;
 	/** Watchdog decision window (nudge → continuation/stopped): counting is frozen, not reset. */
@@ -118,6 +120,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		toolStartedAt = null;
 		fires = 0;
 		lastFireMark = 0;
+		pendingSteers.length = 0;
 		watchdogFrozen = false;
 		loopDetector = null;
 		loopFires = 0;
@@ -163,6 +166,33 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		pendingMs = 0;
 	}
 
+	/** Queue an abort steer; delivered on agent_settled, after the aborted run has torn down. */
+	function queueSteer(customType: string, content: string): void {
+		pendingSteers.push({ customType, content });
+	}
+
+	/** Re-send the queued steers once the run has settled.
+	 *
+	 * Why not sendMessage(deliverAs: "steer") right after ctx.abort(): the abort tears the whole
+	 * run down; the steer is delivered into context by the aborting loop, but the still-aborted
+	 * signal kills the response turn it triggers — the session then goes idle with the steer
+	 * unanswered (real case 2026-12-11 floor-gold session: overrun custom_message at
+	 * 00:39:10.168, assistant stopReason "aborted" 2ms later, then dead until the user typed
+	 * manually). Re-sending after settle with triggerTurn starts a fresh run with a clean abort
+	 * controller, so the model actually answers.
+	 */
+	function deliverPendingSteers(): void {
+		if (pendingSteers.length === 0) return;
+		const queued = pendingSteers.splice(0);
+		for (const { customType, content } of queued) {
+			try {
+				pi.sendMessage({ customType, content, display: true }, { triggerTurn: true });
+			} catch {
+				// Stale session makes every pi call throw; the fuse just stays spent for this fire.
+			}
+		}
+	}
+
 	function tickOnce(): void {
 		const now = Date.now();
 		const dt = now - lastTickAt;
@@ -181,14 +211,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 				lastFireMark = confirmed;
 				try {
 					ctxAbort();
-					pi.sendMessage(
-						{
-							customType: OVERRUN_CUSTOM_TYPE,
-							content: overrunText(Math.floor(confirmed / 60000), cfg.maxrunMinutes, cfg.message),
-							display: true,
-						},
-						{ triggerTurn: true, deliverAs: "steer" },
-					);
+					queueSteer(OVERRUN_CUSTOM_TYPE, overrunText(Math.floor(confirmed / 60000), cfg.maxrunMinutes, cfg.message));
 				} catch {
 					// A stale session makes every pi call throw; the fuse just stays spent for this fire.
 				}
@@ -229,6 +252,10 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		updateStatus(ctx);
 	});
 
+	pi.on("agent_settled", () => {
+		deliverPendingSteers();
+	});
+
 	// Stream deltas are liveness markers. First delta arms stream counting (TTFT excluded);
 	// each delta confirms the previous gap's pending time. No time is written here.
 	pi.on("message_update", (event) => {
@@ -267,14 +294,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		loopDetector = null; // one break per message; exchange latch keeps the total at 1
 		try {
 			ctx?.abort();
-			pi.sendMessage(
-				{
-					customType: LOOP_CUSTOM_TYPE,
-					content: loopText(repeats, cfg?.message),
-					display: true,
-				},
-				{ triggerTurn: true, deliverAs: "steer" },
-			);
+			queueSteer(LOOP_CUSTOM_TYPE, loopText(repeats, cfg?.message));
 			ctx?.ui.notify(`run-limit: stuck thinking loop detected (${repeats} repeats), aborted`, "warning");
 		} catch {
 			// Stale session: the abort already happened or nothing was running.
@@ -334,14 +354,7 @@ export default function runLimitExtension(pi: ExtensionAPI): void {
 		toolLoopFires++;
 		try {
 			ctx?.abort();
-			pi.sendMessage(
-				{
-					customType: TOOL_LOOP_CUSTOM_TYPE,
-					content: toolLoopText(flight.name, runLen, cfg.message),
-					display: true,
-				},
-				{ triggerTurn: true, deliverAs: "steer" },
-			);
+			queueSteer(TOOL_LOOP_CUSTOM_TYPE, toolLoopText(flight.name, runLen, cfg.message));
 			ctx?.ui.notify(`run-limit: repeated identical "${flight.name}" call x${runLen}, aborted`, "warning");
 		} catch {
 			// Stale session: the abort already happened or nothing was running.

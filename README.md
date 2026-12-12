@@ -13,7 +13,7 @@ Coding agents fail slow: a debugging exchange can grind for 30–80 minutes afte
   - Tool execution, including shell command waits: counted wall time start→end.
   - Idle time between turns: not counted.
 - When accumulated work time passes `maxrun` minutes, sends **one** steer message:
-  - interrupt the current turn (queued between tool calls, before the next LLM call),
+  - abort the current run; the steer is queued and delivered after the run settles (via `agent_settled` + `triggerTurn`), so it starts a fresh run instead of dying inside the aborting one,
   - text forces a checkpoint: state the current root-cause hypothesis (file:line) + the single cheapest test, wrap up if done, and never start a new line of investigation without stating why.
 - Fires at most twice per exchange. Only a new real user message resets the clock.
 
@@ -58,7 +58,7 @@ work-time fuse cannot help there — a single unbroken stream trips it only afte
   chars into a loop (median), i.e. minutes instead of tens of minutes.
 - Has its own once-per-exchange latch, independent of the work-time fuse. `maxrep=0` disables
   it; a real user message re-arms it.
-- Composes with `pi-watchdog`: it sends only a plain steer message (`deliverAs: "steer"`), touches no watchdog state, owns no persistent status line (it shows `⏱ 12m/30m` only while a run is live).
+- Composes with `pi-watchdog`: it sends only a plain steer message (delivered after the aborted run settles, via `agent_settled` + `triggerTurn`), touches no watchdog state, owns no persistent status line (it shows `⏱ 12m/30m` only while a run is live).
   - If the watchdog is installed, its decision windows are **excluded from work time** (frozen, never reset): from a `pi-watchdog:nudge` until the matching `continuation`/`stopped`/`fold`, neither stream nor tool time counts — the check turn is watchdog overhead, not task work. Without the watchdog, nothing changes.
 
 ## Config

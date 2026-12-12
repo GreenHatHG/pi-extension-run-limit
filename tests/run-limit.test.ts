@@ -46,6 +46,11 @@ async function toolFor(spanMs: number, name = "bash", args: unknown = {}) {
 	await rt.emit("tool_execution_end", { toolCallId: "t", result: {}, isError: false });
 }
 
+/** The run settles after an abort; the queued steer is delivered then. */
+async function settle() {
+	await rt.emit("agent_settled", { aborted: true });
+}
+
 describe("run-limit extension", () => {
 	it("session_start with no env arms the default limit and clears the status line", async () => {
 		await setup();
@@ -71,17 +76,41 @@ describe("run-limit extension", () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
 		await streamFor(61 * 60_000);
 		// two fires inside one 61min stream: at 1min and 2min of net work (max 2 per exchange)
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		const { message, options } = rt.sentMessages[0]!;
 		expect(message.customType).toBe("run-limit-overrun");
 		expect(message.content).toContain("[Automated run-overrun");
-		expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
+		expect(options).toEqual({ triggerTurn: true });
 		expect(rt.aborts).toHaveLength(2); // the stuck streams were aborted
+
+		// REGRESSION (2026-12-11 floor-gold session): the steer sent right after ctx.abort() was
+		// swallowed by the aborting run — the session went idle and never continued. Now the
+		// steer is held back until the aborted run settles, then delivered via triggerTurn.
 
 		// spent: a third maxrun of work does not fire again
 		await streamFor(61 * 60_000);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		expect(rt.statusBars.get("run-limit")).toContain("fired");
+		teardown();
+	});
+
+	it("REGRESSION (2026-12-11 floor-gold): the steer is held until agent_settled, not sent into the aborting run", async () => {
+		await setup({ PI_RUN_LIMIT: "maxrun=1" });
+		// a fire mid-stream: the steer must NOT be sent while the run is still alive
+		await streamFor(120_000);
+		// the stream ended but the aborted run has not settled yet: nothing delivered
+		expect(rt.sentMessages).toHaveLength(0);
+		await settle();
+		expect(rt.sentMessages).toHaveLength(1);
+		const { message, options } = rt.sentMessages[0]!;
+		expect(message.customType).toBe("run-limit-overrun");
+		expect(options).toEqual({ triggerTurn: true });
+		// a second settle delivers nothing more
+		await rt.emit("agent_settled", { aborted: true });
+		await settle();
+		expect(rt.sentMessages).toHaveLength(1);
 		teardown();
 	});
 
@@ -90,6 +119,7 @@ describe("run-limit extension", () => {
 		await toolFor(61 * 60_000);
 		// a hung tool is caught by the tick's open-span check; the second fire at +1min net
 		// work also lands while the tool is still open
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		expect(rt.aborts).toHaveLength(2);
 		teardown();
@@ -112,6 +142,7 @@ describe("run-limit extension", () => {
 		// a regular bash call afterwards still counts
 		await toolFor(61 * 60_000);
 		// hung-tool open span + event span both land: fires at 1min and 2min net work
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		teardown();
 	});
@@ -126,6 +157,7 @@ describe("run-limit extension", () => {
 		});
 		await toolFor(61 * 60_000);
 		// fires at 1min and 2min net work (both during the still-open tool)
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		teardown();
 	});
@@ -133,6 +165,7 @@ describe("run-limit extension", () => {
 	it("a real user message resets the exchange; watchdog-steered runs keep accumulating", async () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=1" });
 		await streamFor(61 * 60_000);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2); // fired twice (1min and 2min net work)
 
 		// watchdog nudge: new agent run, but the "user" message is an automated injection
@@ -141,6 +174,7 @@ describe("run-limit extension", () => {
 		});
 		// fires spent this exchange
 		await streamFor(61 * 60_000);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 
 		// a real user message resets everything
@@ -148,6 +182,7 @@ describe("run-limit extension", () => {
 			message: { role: "user", content: [{ type: "text", text: "new question from me" }] },
 		});
 		await streamFor(30_000);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2); // still two; new exchange only 30s of work
 		teardown();
 	});
@@ -157,6 +192,7 @@ describe("run-limit extension", () => {
 		await streamFor(40 * 60_000);
 		await toolFor(40 * 60_000);
 		// 80min combined > 1min limit; fires at 1min and 2min net work
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		teardown();
 	});
@@ -218,6 +254,7 @@ describe("run-limit stream counting semantics", () => {
 		vi.advanceTimersByTime(1);
 		await rt.emit("message_update", delta());
 		vi.advanceTimersByTime(1_000);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		expect(rt.aborts).toHaveLength(1);
 		teardown();
@@ -238,6 +275,7 @@ describe("run-limit stream counting semantics", () => {
 		await rt.emit("tool_execution_end", { toolCallId: "t", result: {}, isError: false });
 		// confirmed = 30s stream + 60s pre-freeze tool span; the 40min frozen span is excluded
 		expect(rt.statusBars.get("run-limit")).toContain("1m/1m");
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		const m = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
 		expect(m).toBe(1); // 90s confirmed, frozen 40min NOT included (would read 41m)
@@ -262,11 +300,12 @@ describe("stuck thinking-loop breaker", () => {
 		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
 		await loopThinking(6);
 		expect(rt.aborts).toHaveLength(1);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		const { message, options } = rt.sentMessages[0]!;
 		expect(message.customType).toBe("run-limit-loop");
 		expect(message.content).toContain("[Automated thinking-loop breaker");
-		expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
+		expect(options).toEqual({ triggerTurn: true });
 		teardown();
 	});
 
@@ -274,10 +313,12 @@ describe("stuck thinking-loop breaker", () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=30" });
 		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
 		await loopThinking(6);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		// a fresh message that loops again: latch holds
 		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
 		await loopThinking(6);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		expect(rt.aborts).toHaveLength(1);
 		teardown();
@@ -323,12 +364,14 @@ describe("stuck thinking-loop breaker", () => {
 		await setup({ PI_RUN_LIMIT: "maxrun=30" });
 		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
 		await loopThinking(6);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		await rt.emit("message_start", {
 			message: { role: "user", content: [{ type: "text", text: "try again please" }] },
 		});
 		await rt.emit("message_update", { type: "start", assistantMessageEvent: { type: "start" } });
 		await loopThinking(6);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		expect(rt.aborts).toHaveLength(2);
 		teardown();
@@ -348,6 +391,7 @@ describe("stuck thinking-loop breaker", () => {
 			});
 		}
 		expect(rt.aborts).toHaveLength(1);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		teardown();
 	});
@@ -382,12 +426,13 @@ describe("repeated identical tool-call breaker", () => {
 			await toolCall({ args: { responseId: "mxhjjij5owyt1h" }, result: "# Extensions doc body" });
 		}
 		expect(rt.aborts).toHaveLength(1);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		const { message, options } = rt.sentMessages[0]!;
 		expect(message.customType).toBe("run-limit-tool-loop");
 		expect(message.content).toContain("[Automated tool-call-loop breaker");
 		expect(message.content).toContain('"get_search_content"');
-		expect(options).toEqual({ triggerTurn: true, deliverAs: "steer" });
+		expect(options).toEqual({ triggerTurn: true });
 		teardown();
 	});
 
@@ -397,6 +442,7 @@ describe("repeated identical tool-call breaker", () => {
 			await toolCall({ name: "fetch_content", args: { mode: "raw" }, result: "Error: No URL provided", isError: true });
 		}
 		expect(rt.aborts).toHaveLength(1);
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		teardown();
 	});
@@ -437,6 +483,7 @@ describe("repeated identical tool-call breaker", () => {
 		for (let i = 0; i < 4; i++) {
 			await toolCall({ args: { responseId: "x" }, result: "doc" });
 		}
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		await rt.emit("message_start", {
 			message: { role: "user", content: [{ type: "text", text: "try fetching again" }] },
@@ -444,6 +491,7 @@ describe("repeated identical tool-call breaker", () => {
 		for (let i = 0; i < 4; i++) {
 			await toolCall({ args: { responseId: "x" }, result: "doc" });
 		}
+		await settle();
 		expect(rt.sentMessages).toHaveLength(2);
 		expect(rt.aborts).toHaveLength(2);
 		teardown();
@@ -465,11 +513,13 @@ describe("repeated identical tool-call breaker", () => {
 		for (let i = 0; i < 4; i++) {
 			await toolCall({ args: { responseId: "x" }, result: "doc" });
 		}
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		for (let i = 0; i < 4; i++) {
 			await toolCall({ args: { responseId: "x" }, result: "doc" });
 		}
 		// second run latched (one per exchange), and the few seconds of tool time never hit 1min
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		teardown();
 	});
@@ -489,6 +539,7 @@ describe("run-limit watchdog-freeze semantics", () => {
 			message: { role: "custom", customType: "pi-watchdog:continuation", content: "keep going", display: true },
 		});
 		await streamFor(45 * 60_000); // 75min counted (nudge turn excluded) >= 70min -> fires
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		const content = rt.sentMessages[0]!.message.content as string;
 		// counted work = 30 + 45 = 75min, nudge turn's 30min excluded
@@ -509,6 +560,7 @@ describe("run-limit watchdog-freeze semantics", () => {
 			message: { role: "custom", customType: "pi-watchdog:stopped", content: "", display: true },
 		});
 		await streamFor(40 * 60_000); // 70min counted (frozen turn excluded) >= 65 -> fires
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		const m70 = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
 		expect(m70).toBeGreaterThanOrEqual(65);
@@ -527,6 +579,7 @@ describe("run-limit watchdog-freeze semantics", () => {
 			message: { role: "custom", customType: "pi-watchdog:continuation", content: "go", display: true },
 		});
 		await streamFor(35 * 60_000); // 65min counted (frozen tool excluded) >= 60 -> fires
+		await settle();
 		expect(rt.sentMessages).toHaveLength(1);
 		const m65 = Number((rt.sentMessages[0]!.message.content as string).match(/run for (\d+) minutes/)![1]);
 		expect(m65).toBeGreaterThanOrEqual(60);
